@@ -13,6 +13,7 @@ from meeting_minutes.analyzer import (
     parse_transcript, group_by_speaker, extract_todos,
     extract_decisions, extract_pendings, find_keyword,
     generate_meeting_summary, generate_full_minutes, generate_weekly_report_snippet,
+    is_date_overdue,
 )
 from meeting_minutes.exporter import (
     export_markdown, export_plain_text, export_pendings_only,
@@ -43,6 +44,16 @@ def _select_meeting(storage: Storage, meeting_id: Optional[str] = None, project:
     for m in meetings[:10]:
         print(f"  {m.id}  {m.date}  {m.title}  [{m.project}]")
     sys.exit(1)
+
+
+def _get_all_overdue_todos(storage: Storage, project: Optional[str] = None) -> List[Tuple[Meeting, TodoItem]]:
+    all_meetings = storage.list_meetings(project=project)
+    overdue = []
+    for m in all_meetings:
+        for t in m.todos:
+            if t.status != "done" and is_date_overdue(t.due_date):
+                overdue.append((m, t))
+    return overdue
 
 
 def cmd_init(args):
@@ -86,7 +97,7 @@ def cmd_import(args):
         raw_text=full_text,
     )
 
-    todos = extract_todos(utterances, meeting.id)
+    todos = extract_todos(utterances, meeting.id, meeting.date, meeting.attendees)
     decisions = extract_decisions(utterances, meeting.id)
     pendings = extract_pendings(utterances, meeting.id)
     meeting.todos = todos
@@ -111,18 +122,36 @@ def cmd_summary(args):
     _require_init(storage)
 
     if args.weekly:
-        since = (date.today() - timedelta(days=7)).isoformat()
-        meetings = [m for m in storage.list_meetings() if m.date >= since]
+        all_meetings = storage.list_meetings(project=args.project)
+
+        if args.from_date:
+            from_date = args.from_date
+        else:
+            from_date = (date.today() - timedelta(days=7)).isoformat()
+
+        if args.to_date:
+            to_date = args.to_date
+        else:
+            to_date = date.today().isoformat()
+
+        meetings = [
+            m for m in all_meetings
+            if from_date <= m.date <= to_date
+        ]
+
         if not meetings:
-            print("最近 7 天暂无会议记录")
+            date_range = f"{from_date} 至 {to_date}"
+            proj = f"（项目：{args.project}）" if args.project else ""
+            print(f"{date_range} 内{proj}暂无会议记录")
             return
-        print(generate_weekly_report_snippet(meetings))
+
+        print(generate_weekly_report_snippet(meetings, from_date, to_date, args.project))
         return
 
     meeting = _select_meeting(storage, args.id, args.project)
 
     if args.rebuild:
-        meeting.todos = extract_todos(meeting.utterances, meeting.id)
+        meeting.todos = extract_todos(meeting.utterances, meeting.id, meeting.date, meeting.attendees)
         meeting.decisions = extract_decisions(meeting.utterances, meeting.id)
         meeting.pendings = extract_pendings(meeting.utterances, meeting.id)
         meeting.summary = generate_meeting_summary(meeting)
@@ -193,18 +222,13 @@ def cmd_task(args):
     _require_init(storage)
 
     if args.overdue:
-        all_meetings = storage.list_meetings()
-        overdue_todos = []
-        for m in all_meetings:
-            for t in m.todos:
-                if t.is_overdue():
-                    overdue_todos.append((m, t))
+        overdue_todos = _get_all_overdue_todos(storage, args.project)
         if not overdue_todos:
             print("✅ 没有逾期任务")
             return
         print(f"⚠️  共 {len(overdue_todos)} 项逾期任务：\n")
         for m, t in overdue_todos:
-            print(f"📌 [{m.date} {m.title}]")
+            print(f"📌 [{m.date} {m.title}]  {t.id}")
             print(f"   {t.content}")
             print(f"   负责人：{t.assignee or '未指派'}  |  截止：{t.due_date}\n")
         return
@@ -225,7 +249,7 @@ def cmd_task(args):
         print(f"共 {len(all_todos)} 项任务：\n")
         for m, t in all_todos:
             status_icon = "✅" if t.status == "done" else "⏳" if t.status == "in_progress" else "⬜"
-            overdue = "  ⚠️ 逾期" if t.is_overdue() else ""
+            overdue = "  ⚠️ 逾期" if (t.status != "done" and is_date_overdue(t.due_date)) else ""
             print(f"{status_icon} {t.content}")
             print(f"   会议：{m.title}（{m.date}）")
             print(f"   负责人：{t.assignee or '-'}  |  截止：{t.due_date or '-'}{overdue}  |  ID: {t.id}\n")
@@ -300,12 +324,13 @@ def cmd_export(args):
     meeting = _select_meeting(storage, args.id, args.project)
 
     fmt = args.format or "markdown"
+    fmt = fmt.lower()
     include_pendings = not args.no_pendings
 
-    if fmt == "markdown":
+    if fmt in ("markdown", "md"):
         content = export_markdown(meeting, include_pendings)
         default_ext = ".md"
-    elif fmt == "text" or fmt == "txt":
+    elif fmt in ("text", "txt"):
         content = export_plain_text(meeting, include_pendings)
         default_ext = ".txt"
     else:
@@ -429,12 +454,7 @@ def cmd_review(args):
         return
 
     if args.overdue:
-        all_meetings = storage.list_meetings(project=args.project)
-        overdue = []
-        for m in all_meetings:
-            for t in m.todos:
-                if t.is_overdue():
-                    overdue.append((m, t))
+        overdue = _get_all_overdue_todos(storage, args.project)
         if not overdue:
             print("✅ 没有逾期任务")
             return
@@ -523,6 +543,8 @@ def build_parser():
     p_summary.add_argument("--case-sensitive", action="store_true", help="关键词区分大小写")
     p_summary.add_argument("--rebuild", action="store_true", help="重新提取摘要信息")
     p_summary.add_argument("--weekly", action="store_true", help="生成本周周报片段")
+    p_summary.add_argument("--from", dest="from_date", help="周报起始日期 YYYY-MM-DD")
+    p_summary.add_argument("--to", dest="to_date", help="周报结束日期 YYYY-MM-DD")
     p_summary.set_defaults(func=cmd_summary)
 
     # task

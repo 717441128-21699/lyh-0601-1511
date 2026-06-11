@@ -1,7 +1,150 @@
 import re
 from typing import List, Dict, Tuple, Optional
-from datetime import datetime
+from datetime import datetime, date, timedelta
 from .storage import Utterance, TodoItem, Decision, PendingItem, generate_id
+
+
+WEEKDAY_MAP = {
+    "一": 0, "1": 0,
+    "二": 1, "2": 1,
+    "三": 2, "3": 2,
+    "四": 3, "4": 3,
+    "五": 4, "5": 4,
+    "六": 5, "6": 5,
+    "日": 6, "天": 6, "7": 6,
+}
+
+
+def parse_relative_date(rel_text: str, base_date: date) -> Optional[date]:
+    rel = rel_text.strip()
+    rel_lower = rel
+
+    m = re.match(r"^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$", rel)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+
+    m = re.match(r"^明\s*天$", rel_lower)
+    if m:
+        return base_date + timedelta(days=1)
+    m = re.match(r"^今\s*天$", rel_lower)
+    if m:
+        return base_date
+    m = re.match(r"^后\s*天$", rel_lower)
+    if m:
+        return base_date + timedelta(days=2)
+
+    m = re.match(r"^大?后\s*天$", rel_lower)
+    if m:
+        return base_date + timedelta(days=3 if "大" in rel else 2)
+
+    m = re.match(r"^周\s*末$", rel_lower)
+    if m:
+        days_ahead = (5 - base_date.weekday()) % 7
+        if days_ahead == 0:
+            days_ahead = 7
+        return base_date + timedelta(days=days_ahead)
+
+    m = re.match(r"^月\s*底$", rel_lower)
+    if m:
+        if base_date.month == 12:
+            next_month = date(base_date.year + 1, 1, 1)
+        else:
+            next_month = date(base_date.year, base_date.month + 1, 1)
+        return next_month - timedelta(days=1)
+
+    m = re.match(r"^月\s*初$", rel_lower)
+    if m:
+        return date(base_date.year, base_date.month, 1)
+
+    m = re.match(r"^月\s*中$", rel_lower)
+    if m:
+        return date(base_date.year, base_date.month, 15)
+
+    m = re.match(r"^本\s*周$", rel_lower)
+    if m:
+        days_ahead = (4 - base_date.weekday()) % 7
+        if days_ahead == 0:
+            days_ahead = 7
+        return base_date + timedelta(days=days_ahead)
+
+    m = re.match(r"^下\s*周$", rel_lower)
+    if m:
+        days_ahead = (7 - base_date.weekday()) + 4
+        return base_date + timedelta(days=days_ahead)
+
+    m = re.match(r"^下\s*下周$", rel_lower)
+    if m:
+        days_ahead = (14 - base_date.weekday()) + 4
+        return base_date + timedelta(days=days_ahead)
+
+    m = re.match(r"^(本|下|下下)\s*周\s*([一二三四五六日天1-7])\s*$", rel_lower)
+    if m:
+        week_prefix = m.group(1)
+        weekday_char = m.group(2)
+        target_weekday = WEEKDAY_MAP.get(weekday_char)
+        if target_weekday is None:
+            return None
+        if week_prefix == "本":
+            delta = target_weekday - base_date.weekday()
+            if delta < 0:
+                delta += 7
+        elif week_prefix == "下":
+            delta = (target_weekday - base_date.weekday()) + 7
+            if delta <= 0:
+                delta += 7
+        else:
+            delta = (target_weekday - base_date.weekday()) + 14
+            if delta <= 0:
+                delta += 7
+        return base_date + timedelta(days=delta)
+
+    m = re.match(r"^(周|星期)\s*([一二三四五六日天1-7])\s*$", rel_lower)
+    if m:
+        weekday_char = m.group(2)
+        target_weekday = WEEKDAY_MAP.get(weekday_char)
+        if target_weekday is None:
+            return None
+        delta = target_weekday - base_date.weekday()
+        if delta <= 0:
+            delta += 7
+        return base_date + timedelta(days=delta)
+
+    m = re.match(r"^(\d+)\s*天\s*(?:之|以)?前$", rel_lower)
+    if m:
+        return base_date + timedelta(days=int(m.group(1)))
+
+    return None
+
+
+def resolve_due_date(text: str, base_date_str: str) -> str:
+    if not text:
+        return ""
+    try:
+        base_date = datetime.strptime(base_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        base_date = date.today()
+
+    for pat in DATE_PATTERNS:
+        m = re.search(pat, text)
+        if m:
+            raw = m.group(1).strip()
+            resolved = parse_relative_date(raw, base_date)
+            if resolved:
+                return resolved.strftime("%Y-%m-%d")
+    return ""
+
+
+def is_date_overdue(due_date_str: str) -> bool:
+    if not due_date_str:
+        return False
+    try:
+        due = datetime.strptime(due_date_str, "%Y-%m-%d").date()
+        return date.today() > due
+    except ValueError:
+        return False
 
 
 TODO_PATTERNS = [
@@ -24,14 +167,18 @@ PENDING_PATTERNS = [
 ]
 
 ASSIGNEE_PATTERNS = [
-    r"(?:由|让|找|给|@)\s*([\u4e00-\u9fa5A-Za-z0-9_]{2,10})\s*(?:负责|跟进|处理|完成|做|弄|准备|提供)",
-    r"([\u4e00-\u9fa5A-Za-z0-9_]{2,10})\s*(?:负责|来做|跟进一下|处理一下|搞定)",
+    r"(?:由|让|找|给|@)\s*([\u4e00-\u9fa5A-Za-z]{2,8})\s*(?:负责|跟进|处理|完成|做|弄|准备|提供)",
+    r"^([\u4e00-\u9fa5A-Za-z]{2,8})\s*(?:负责|来做|跟进一下|处理一下|搞定|提交|准备|提供|发送|确认|联系|安排|落实|推进|执行)",
+    r"^([\u4e00-\u9fa5A-Za-z]{2,8})\s*(?:需要|要|应该|必须|得)\s+",
 ]
 
 DATE_PATTERNS = [
     r"(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?)",
-    r"((?:本周|这周|下周|明天|后天|今天|周末|月底|月初|月中)\s*(?:之前|以前|内)?)",
-    r"((?:周[一二三四五六日天]|星期[一二三四五六日天]))",
+    r"((?:本|下|下下)\s*周\s*[一二三四五六日天1-7])",
+    r"((?:周|星期)\s*[一二三四五六日天1-7])",
+    r"((?:明天|后天|今天|大后天|大前天)\s*(?:之前|以前|内)?)",
+    r"((?:本周|这周|下周|下下周|周末|月底|月初|月中)\s*(?:之前|以前|内)?)",
+    r"((?:\d+)\s*天\s*(?:之|以)?前)",
 ]
 
 SPEAKER_PATTERN = re.compile(
@@ -129,28 +276,6 @@ def _find_all_patterns(text: str, patterns: List[str]) -> List[str]:
     return results
 
 
-def extract_todos(utterances: List[Utterance], meeting_id: str = "") -> List[TodoItem]:
-    todos: List[TodoItem] = []
-    for u in utterances:
-        content = u.content
-        found_items = _find_all_patterns(content, TODO_PATTERNS)
-        for item_text in found_items:
-            assignee = _extract_assignee(item_text + " " + content)
-            due_date = _extract_date(item_text + " " + content)
-            todo = TodoItem(
-                id=generate_id("t"),
-                content=item_text,
-                assignee=assignee or u.speaker if u.speaker != "Unknown" else assignee,
-                due_date=due_date,
-                status="pending",
-                priority="medium",
-                created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                meeting_id=meeting_id,
-            )
-            todos.append(todo)
-    return todos
-
-
 def extract_decisions(utterances: List[Utterance], meeting_id: str = "") -> List[Decision]:
     decisions: List[Decision] = []
     for u in utterances:
@@ -179,35 +304,131 @@ def extract_pendings(utterances: List[Utterance], meeting_id: str = "") -> List[
     return pendings
 
 
-def _extract_assignee(text: str) -> str:
+def _extract_assignee(text: str, known_names: List[str] = None) -> str:
+    if known_names:
+        for name in known_names:
+            if name and len(name) >= 2 and name in text:
+                return name
+
     for pat in ASSIGNEE_PATTERNS:
         m = re.search(pat, text)
         if m:
-            return m.group(1).strip()
+            candidate = m.group(1).strip()
+            if _is_likely_name(candidate):
+                return candidate
     return ""
 
 
-def _extract_date(text: str) -> str:
-    for pat in DATE_PATTERNS:
-        m = re.search(pat, text)
-        if m:
-            raw = m.group(1)
-            normalized = _normalize_date(raw)
-            if normalized:
-                return normalized
-    return ""
+def _is_likely_name(text: str) -> bool:
+    if len(text) < 2 or len(text) > 8:
+        return False
+    if re.search(r"(需要|应该|必须|预计|可能|大概|也许|这边|那边|今天|明天|后天|本周|下周|负责|跟进|处理|完成|提交|准备|提供|发送|确认|联系|安排|落实|推进|执行)", text):
+        return False
+    if re.match(r"^[那这你我他它她]\s*", text):
+        return False
+    if re.match(r"^[0-9]+$", text):
+        return False
+    return True
 
 
-def _normalize_date(raw: str) -> str:
-    raw = raw.strip()
-    raw = raw.replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-")
-    try:
-        if re.match(r"^\d{4}-\d{1,2}-\d{1,2}$", raw):
-            parts = raw.split("-")
-            return f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
-    except ValueError:
-        pass
-    return raw
+def _is_question(text: str) -> bool:
+    if text.strip().endswith(("?", "？")):
+        return True
+    if re.search(r"(是否|要不要|能不能|可不可以|行不行|有没有|是不是|请问|请教)", text.strip()):
+        return True
+    return False
+
+
+def _is_pending_text(text: str) -> bool:
+    return bool(re.search(r"(待确认|待核实|待讨论|待定|需要确认|需要核实|还需讨论|未确定|不确定|后续再|下次再)", text))
+
+
+def _is_discussion_topic(text: str) -> bool:
+    if re.search(r"^(讨论|聊一聊|谈谈|说一下|说下|汇报|介绍|分享).*一下", text):
+        return True
+    if re.search(r"讨论一下|研究一下|协商一下|沟通一下", text):
+        return True
+    return False
+
+
+def _has_action_item(text: str) -> bool:
+    return bool(re.search(r"(负责|跟进|处理|完成|提交|准备|提供|发送|确认|联系|安排|落实|推进|执行|需要|要|应该|必须|得|请|麻烦)", text))
+
+
+def _split_action_items(text: str) -> List[str]:
+    items = []
+
+    cleaned_text = re.sub(r"^.*?(?:总结一下|行动项|今天的|本次会议).*?[:：]\s*", "", text, count=1)
+
+    separators = r"[；;]\s*|\n+|\s+[和与及]\s+"
+    split_parts = re.split(separators, cleaned_text)
+
+    for part in split_parts:
+        part = part.strip()
+        if len(part) > 4 and re.search(r"(负责|跟进|处理|完成|提交|准备|提供|发送|确认|联系|安排|落实|推进|执行|需要|要|应该|必须|得|请|麻烦)", part):
+            items.append(part)
+
+    if not items:
+        if len(text) > 4 and re.search(r"(负责|跟进|处理|完成|提交|准备|提供|发送|确认|联系|安排|落实|推进|执行|需要|要|应该|必须|得|请|麻烦)", text):
+            items.append(text.strip())
+
+    return items
+
+
+def _clean_todo_content(text: str) -> str:
+    text = re.sub(r"^(请|麻烦|希望|建议)\s*", "", text)
+    text = re.sub(r"^(需要|要|应该|必须|得)\s*", "", text)
+    text = re.sub(r"\s*(?:了|哦|啊|呢|吧|嘛)\s*$", "", text)
+    text = re.sub(r"[。！？.!?]$", "", text)
+    return text.strip()
+
+
+def extract_todos(utterances: List[Utterance], meeting_id: str = "", meeting_date: str = "", attendees: List[str] = None) -> List[TodoItem]:
+    todos: List[TodoItem] = []
+    seen_contents = set()
+
+    for u in utterances:
+        content = u.content
+
+        action_items = _split_action_items(content)
+        for item_text in action_items:
+            if _is_question(item_text) or _is_pending_text(item_text) or _is_discussion_topic(item_text):
+                continue
+
+            if not _has_action_item(item_text):
+                continue
+
+            clean_text = _clean_todo_content(item_text)
+            if len(clean_text) < 4:
+                continue
+
+            if clean_text in seen_contents:
+                continue
+            seen_contents.add(clean_text)
+
+            assignee = _extract_assignee(item_text, attendees)
+            if not assignee:
+                assignee = _extract_assignee(content, attendees)
+            if not assignee and u.speaker != "Unknown":
+                assignee = u.speaker
+
+            due_date = resolve_due_date(item_text, meeting_date)
+            if not due_date:
+                due_date = resolve_due_date(content, meeting_date)
+
+            todo = TodoItem(
+                id=generate_id("t"),
+                content=clean_text,
+                assignee=assignee,
+                due_date=due_date,
+                status="pending",
+                priority="medium",
+                created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                meeting_id=meeting_id,
+            )
+            todos.append(todo)
+
+    return todos
 
 
 def find_keyword(utterances: List[Utterance], keyword: str, case_sensitive: bool = False) -> List[Tuple[str, str]]:
@@ -287,41 +508,80 @@ def generate_full_minutes(meeting) -> str:
     return "\n".join(lines)
 
 
-def generate_weekly_report_snippet(meetings) -> str:
+def generate_weekly_report_snippet(meetings, from_date: str = "", to_date: str = "", project: str = "") -> str:
     lines = []
-    lines.append("## 本周会议总结")
+
+    if from_date and to_date:
+        proj = f"【{project}】" if project else ""
+        lines.append(f"# 周报 {proj} {from_date} ~ {to_date}")
+    else:
+        lines.append("## 本周会议总结")
     lines.append("")
-    lines.append(f"共 {len(meetings)} 场会议：")
+
+    projects = {}
     for m in meetings:
-        lines.append(f"- {m.date} {m.title}（{m.project}）")
+        if m.project not in projects:
+            projects[m.project] = []
+        projects[m.project].append(m)
+
+    lines.append(f"### 会议概览")
+    lines.append("")
+    for proj_name, proj_meetings in projects.items():
+        lines.append(f"**{proj_name}**：共 {len(proj_meetings)} 场")
+        for m in proj_meetings:
+            lines.append(f"- {m.date} {m.title}")
     lines.append("")
 
     all_todos = []
     all_decisions = []
+    all_pendings = []
     for m in meetings:
         all_todos.extend(m.todos)
         all_decisions.extend(m.decisions)
+        all_pendings.extend(m.pendings)
 
     if all_decisions:
-        lines.append("### 重要决策")
+        lines.append("### 🎯 重要决策")
+        lines.append("")
+        seen = set()
         for d in all_decisions:
-            lines.append(f"- {d.content}")
+            if d.content not in seen:
+                seen.add(d.content)
+                who = f"（{d.made_by}）" if d.made_by else ""
+                lines.append(f"- {d.content}{who}")
         lines.append("")
 
-    if all_todos:
-        lines.append("### 进行中的任务")
-        for t in all_todos:
-            if t.status != "done":
-                who = f"（{t.assignee}）" if t.assignee else ""
-                when = f" [截止 {t.due_date}]" if t.due_date else ""
-                lines.append(f"- {t.content}{who}{when}")
+    in_progress = [t for t in all_todos if t.status != "done"]
+    if in_progress:
+        lines.append("### 🚀 进行中的任务")
+        lines.append("")
+        for t in in_progress:
+            parts = [f"- [ ] {t.content}"]
+            if t.assignee:
+                parts.append(f"  **负责人：{t.assignee}**")
+            if t.due_date:
+                overdue = " ⚠️逾期" if is_date_overdue(t.due_date) else ""
+                parts.append(f"  截止：{t.due_date}{overdue}")
+            lines.append(" ".join(parts))
         lines.append("")
 
-        done = [t for t in all_todos if t.status == "done"]
-        if done:
-            lines.append("### 已完成任务")
-            for t in done:
-                lines.append(f"- ✅ {t.content}")
-            lines.append("")
+    done = [t for t in all_todos if t.status == "done"]
+    if done:
+        lines.append("### ✅ 已完成任务")
+        lines.append("")
+        for t in done:
+            lines.append(f"- [x] {t.content}（{t.assignee or '未指派'}）")
+        lines.append("")
+
+    if all_pendings:
+        lines.append("### ❓ 待确认事项")
+        lines.append("")
+        seen = set()
+        for p in all_pendings:
+            if p.content not in seen:
+                seen.add(p.content)
+                who = f"（{p.question_for}）" if p.question_for else ""
+                lines.append(f"- ❓ {p.content}{who}")
+        lines.append("")
 
     return "\n".join(lines)
